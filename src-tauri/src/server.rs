@@ -44,6 +44,8 @@ pub struct AppInner {
     pub auth_pending: bool,
     /// 新版 dsh：认证 cookie 已注入 WebView2（iframe 可直接加载）
     pub auth_done: bool,
+    /// 回环桥接页 base URL（dsh ≥ 0.3.0 跨站栅栏适配；空 = 不可用，回退直连 iframe）
+    pub bridge_url: String,
 }
 
 /// 终端输出缓冲上限（字节）
@@ -88,6 +90,7 @@ impl AppInner {
             needs_download: false,
             auth_pending: false,
             auth_done: false,
+            bridge_url: String::new(),
         }
     }
 }
@@ -103,6 +106,7 @@ pub fn emit_state(app: &AppHandle, inner: &Arc<Mutex<AppInner>>) {
             "message": g.message,
             "url": g.url,
             "zoom": g.zoom,
+            "bridge": g.bridge_url,
         }),
     );
 }
@@ -269,8 +273,8 @@ fn http_status(port: u16) -> Option<u16> {
 /// 服务是否已响应：dsh ≥ 0.1.2-rc.1 引入浏览器 token 认证后，无 token/cookie 的
 /// `GET /` 返回 401（认证门存在 = 服务已就绪，UI 由带 token 的 URL 完成换 cookie）；
 /// 旧版返回 200。因此 200 / 30x / 401 均视为"HTTP 服务活着"。
-fn http_responsive(port: u16) -> bool {
-    matches!(http_status(port), Some(200) | Some(401) | Some(302) | Some(303))
+fn http_service_alive(status: Option<u16>) -> bool {
+    matches!(status, Some(200) | Some(401) | Some(302) | Some(303))
 }
 
 /// 从终端输出提取 dsh 打印的 Web URL（`dsh web: http://127.0.0.1:3080/?token=…`）。
@@ -1017,6 +1021,8 @@ fn start_probe(app: AppHandle, inner: Arc<Mutex<AppInner>>) {
             (g.settings.port, g.gen)
         };
         let started = Instant::now();
+        // 认证等待基准：首次看到 HTTP 服务响应的时间（token 行可能更晚才打印）
+        let mut first_responsive: Option<Instant> = None;
         loop {
             // 一次锁内读取 stop / gen / 生效超时（下载特征命中时超时会动态放宽）
             let (stop, stale, timeout) = {
@@ -1026,32 +1032,28 @@ fn start_probe(app: AppHandle, inner: Arc<Mutex<AppInner>>) {
             if stop.load(Ordering::Relaxed) || stale {
                 return;
             }
-            if http_responsive(port) {
+            let status = http_status(port);
+            if http_service_alive(status) {
                 if inner.lock().unwrap().gen != gen {
                     return;
                 }
-                // 认证处理（dsh ≥ 0.1.2-rc.1）：
-                // HTTP 首见就绪可能早于 reader 解析到 token 打印行——此时 auth_pending
-                // 尚未置位，与"旧版无需认证"不可区分。首次 HTTP 就绪后进入短暂 grace，
-                // 期间若 reader 置位 auth_pending 则转入 cookie 等待；grace 过后仍未置位
-                // 视为旧版（无认证），直接就绪。
-                let (auth_pending, auth_done) = {
-                    let g = inner.lock().unwrap();
-                    (g.auth_pending, g.auth_done)
-                };
-                if !auth_pending && !auth_done {
-                    if started.elapsed() < Duration::from_millis(2500) {
-                        // grace：给 reader 时间解析 dsh web 打印行
-                        std::thread::sleep(Duration::from_millis(300));
-                        continue;
+                // 认证处理（dsh ≥ 0.1.2-rc.1）：以 `GET /` 的 HTTP 状态确定性判断，
+                // 不再用固定时间窗猜 token 打印时机：
+                //  - 200/30x：旧版（无需浏览器认证）→ 直接就绪；
+                //  - 401：认证门存在 → 必须等 reader 捕获 token（auth_pending）并完成
+                //    cookie 注入（auth_done）后再就绪，否则 iframe 首载会 401。
+                //    dsh 0.3.0 的 token 行在 loader settle + audit 之后才打印，可能晚于
+                //    HTTP 首响，故等待窗口从首次响应起算。
+                let first = *first_responsive.get_or_insert_with(Instant::now);
+                if status == Some(401) {
+                    let auth_done = { inner.lock().unwrap().auth_done };
+                    if !auth_done {
+                        if first.elapsed() < Duration::from_secs(timeout.min(20)) {
+                            std::thread::sleep(Duration::from_millis(300));
+                            continue;
+                        }
+                        eprintln!("[dsh-ui] auth cookie wait timed out, proceeding");
                     }
-                } else if auth_pending && !auth_done {
-                    // 已捕获 token：等待注入完成（上限 8s，避免注入失败拖死启动）
-                    if started.elapsed() < Duration::from_secs(timeout.min(8)) {
-                        std::thread::sleep(Duration::from_millis(300));
-                        continue;
-                    }
-                    eprintln!("[dsh-ui] auth cookie wait timed out, proceeding");
                 }
                 // 单锁复查代次与停止标志后提交 Ready（避免过期探针污染新代）
                 {

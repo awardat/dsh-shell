@@ -9,6 +9,8 @@ export interface AppState {
   message?: string;
   url: string;
   zoom: number;
+  /** 回环桥接页 base URL（dsh ≥ 0.3.0 跨站栅栏适配）；空/缺省 = 直连 iframe */
+  bridge?: string;
 }
 
 export interface Settings {

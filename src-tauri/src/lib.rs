@@ -1,4 +1,5 @@
 mod auth;
+mod bridge;
 mod commands;
 mod download;
 mod job;
@@ -57,7 +58,18 @@ pub fn run() {
             }
 
             // 全局状态必须先 manage：窗口构建后页面可能立即触发加载
-            let inner = Arc::new(Mutex::new(server::AppInner::new(settings.clone(), config_dir)));
+            let mut inner_state =
+                server::AppInner::new(settings.clone(), config_dir);
+            // 回环桥接页（dsh ≥ 0.3.0 的跨站栅栏）：壳的 iframe 先载桥接页，再由桥接页
+            // （127.0.0.1 源）嵌入 DSH UI，使内层导航的 Sec-Fetch-Site 为 same-site
+            let bridge = bridge::start();
+            let bridge_port = bridge.as_ref().map(|(_, p)| *p);
+            if let Some((url, _)) = &bridge {
+                inner_state.bridge_url = url.clone();
+            } else {
+                eprintln!("[dsh-ui] bridge server unavailable; iframe will load DSH directly");
+            }
+            let inner = Arc::new(Mutex::new(inner_state));
             app.manage(inner.clone());
 
             // 主窗口：shell 页面（iframe 内嵌 DSH UI + 右下角终端按钮/面板）
@@ -100,7 +112,12 @@ pub fn run() {
                 let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
                 let is_dsh_service =
                     scheme == "http" && is_loopback && url.port() == Some(dsh_port);
-                if is_dsh_service {
+                // 桥接页（回环、随机端口、仅壳内部使用；主框架正常不会导航到它）
+                let is_bridge = scheme == "http"
+                    && is_loopback
+                    && bridge_port.is_some()
+                    && url.port() == bridge_port;
+                if is_dsh_service || is_bridge {
                     return true;
                 }
                 let _ = tauri_plugin_opener::OpenerExt::opener(&nav_handle)

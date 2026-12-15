@@ -128,7 +128,13 @@ function showIpcError() {
   }
 }
 
-function applyState(p: { phase: string; message?: string; url: string; zoom: number }) {
+function applyState(p: {
+  phase: string;
+  message?: string;
+  url: string;
+  zoom: number;
+  bridge?: string;
+}) {
   url = p.url;
   zoomLabel.textContent = `${Math.round(p.zoom * 100)}%`;
 
@@ -158,7 +164,12 @@ function applyState(p: { phase: string; message?: string; url: string; zoom: num
     const enteredReady = lastPhase !== "ready";
     if (!loaded || enteredReady) {
       loaded = true;
-      frame.src = p.url;
+      // 经回环桥接页嵌入 DSH UI：dsh ≥ 0.3.0 拒绝 Sec-Fetch-Site: cross-site 的请求，
+      // 顶层 tauri.localhost 直接嵌入会被 403；桥接页源为 127.0.0.1（same-site）可过栅栏。
+      // bridge 为空（桥接服务不可用）时回退直连。
+      frame.src = p.bridge
+        ? `${p.bridge}?u=${encodeURIComponent(p.url)}`
+        : p.url;
     }
   } else if (p.phase === "failed") {
     floatDot.classList.add("err");

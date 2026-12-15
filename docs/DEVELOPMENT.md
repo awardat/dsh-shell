@@ -61,8 +61,8 @@ npm run build
 - 安装包复制到 `<项目根>\release\`（**所有历史版本保留，不清理**，同名版本覆盖）；
 - 脚本自动配置 GNU 工具链 PATH 与代理（未设置时默认 `http://127.0.0.1:10808`）。
 
-> **版本号约定**：每次功能改动，版本号**第三段 +1**，前两段保持不变（当前 0.1.29，
-> 由 0.1.0 累计 29 次改动而来）。同步修改三处：
+> **版本号约定**：每次功能改动，版本号**第三段 +1**，前两段保持不变（当前 0.1.30，
+> 由 0.1.0 累计 30 次改动而来）。同步修改三处：
 > `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`package.json`。
 > 安装包命名 `dsh_shell_<版本>_<架构>-setup.exe`（由 `productName: "dsh_shell"` 驱动）。
 > 每次发版同步更新 `README.md` 的「更新记录」章节（与版本一一对应）。
@@ -80,9 +80,19 @@ npm run build
 > 同 `packages/client/connection/src/browser-auth.ts` 的 `authorizeIndex` 语义），再经
 > WebView2 `CookieManager` 注入 **SameSite=None + Secure + HttpOnly + 持久（30 天）** 的等价 cookie
 > （None 使跨站 iframe 请求可携带；WebView2 默认允许第三方 cookie；127.0.0.1 为 trustworthy origin）。
-> `probe` 就绪判定（`http_responsive` 接受 200/30x/401——401 即认证门存在）会**等待注入完成
-> （auth_done，上限 8s）后再广播 Ready**，确保 iframe 首载即带 cookie。签名 secret 持久于凭据、
-> cookie 不绑定进程 token → dsh 重启/壳重启后 cookie 仍有效。旧版 dsh 无此机制，行为不变。
+> `probe` 就绪判定（`http_status` 接受 200/30x/401——401 即认证门存在）在 **401** 时**确定性等待**
+> token 捕获 + cookie 注入完成（`auth_done`，等待窗口自首次 HTTP 响应起算、上限 20s）后再广播 Ready，
+> 确保 iframe 首载即带 cookie（dsh 0.3.0 的 token 行在 loader settle + audit 后才打印，晚于 HTTP 首响）。
+> 签名 secret 持久于凭据、cookie 不绑定进程 token → dsh 重启/壳重启后 cookie 仍有效。旧版 dsh 无此机制，行为不变。
+>
+> **dsh ≥ 0.3.0 的跨站栅栏（0.1.30 适配）**：连接层 `isTrustedApiRequest`（`dsh-client-connection`）
+> 拒绝 `Sec-Fetch-Site: cross-site` 的请求（403 forbidden）。壳顶层页在 `http://tauri.localhost/`，
+> 直接 iframe 嵌入 `http://127.0.0.1:<port>/` 会由顶层页发起跨站导航 → 403（浏览器直接打开无此标记，正常）。
+> WebView2 的 WebResourceRequested 改写该头无效（UA 会覆盖）。适配方式：`bridge.rs` 内置一个只监听
+> 回环、随机端口的极小静态页服务；壳的 iframe 先加载 `http://127.0.0.1:<bridgePort>/bridge?u=<url>`，
+> 由桥接页（同属 127.0.0.1，与 DSH 为 same-site）再嵌入 DSH UI → 内层导航 `Sec-Fetch-Site: same-site`
+> 通过栅栏。桥接页的 iframe 同样声明 `allow="clipboard-read; clipboard-write"`（剪贴板权限委派需逐层透传）。
+> `bridge_url` 随 `get_state` / `state:changed` 下发给前端拼接 iframe 地址；桥接服务不可用时回退直连。
 
 NSIS 使用自定义模板 `src-tauri\nsis\installer.nsi`（基于 tauri 2.11.4 官方模板改造）：
 
@@ -202,6 +212,7 @@ src-tauri/src/
 │                       # 终端输出扫描（失败特征、下载特征、token 行）
 ├─ auth.rs              # dsh ≥ 0.1.2-rc.1 浏览器认证：解析 token URL → HTTP 换 cookie →
 │                       # WebView2 CookieManager 注入（SameSite=None + Secure + 30 天）
+├─ bridge.rs            # dsh ≥ 0.3.0 跨站栅栏适配：回环随机端口桥接页（静态页 + 内嵌 DSH iframe）
 ├─ terminal.rs          # ConPTY 会话（portable-pty）：cmd.exe + 进程树 Job Object
 ├─ zoom.rs              # 缩放（50–300%）：应用/持久化
 ├─ download.rs          # WebView2 下载支持（下载起始/权限/完成事件；来源校验 + 文件名清洗）
@@ -228,8 +239,8 @@ ui/                     # 前端（Vite + 原生 TS + xterm.js），单页面
   作为 dsh web 的启动目录；手动设置后不覆盖。
 - **就绪判定**：端口 TCP 有监听即「直连」（不区分占用者；直连时若探测到 401 →
   提示用户重启服务以完成认证）；启动路径以「HTTP 200 / 30x / 401」为就绪
-  （401 = 认证门存在，服务已就绪），并等认证 cookie 注入完成（宽限 ≤8s）后广播 Ready，
-  终端输出同时扫失败特征（`eaddrinuse` 等）快速失败；
+  （401 = 认证门存在，服务已就绪；此时**确定性等待** token 捕获 + cookie 注入完成，
+  等待窗口自首次 HTTP 响应起算、上限 20s），终端输出同时扫失败特征（`eaddrinuse` 等）快速失败；
 - **缩放**：WebView2 zoom factor 由 shell 页面按钮/Ctrl±0 触发（iframe 内快捷键
   不可注入，缩放按钮不受影响）；
 - **退出清理**：应用退出时 Job Object 句柄关闭 → cmd/pnpm/node 整树终止；

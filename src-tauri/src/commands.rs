@@ -15,6 +15,7 @@ pub fn get_state(_app: AppHandle, state: Inner<'_>) -> serde_json::Value {
         "message": g.message,
         "url": g.url,
         "zoom": g.zoom,
+        "bridge": g.bridge_url,
     })
 }
 
